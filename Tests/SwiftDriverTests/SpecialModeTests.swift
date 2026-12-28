@@ -574,6 +574,23 @@ import CRT
     }
   }
 
+  /// Every driver asks a shared scanner for the supported arguments, which the
+  /// loaded library only needs to compute once.
+  @Test func supportedArgumentsAreQueriedOncePerScanner() throws {
+    let driver = try TestDriver(args: ["swiftc", "-target", "arm64-apple-macosx14.0"])
+    let swiftScanLibPath = try #require(try driver.getSwiftScanLibPath())
+    guard localFileSystem.exists(swiftScanLibPath) else { return }
+    let swiftScan = try SwiftScan(dylib: swiftScanLibPath)
+    guard swiftScan.canQuerySupportedArguments() else { return }
+    #expect(swiftScan.supportedArgumentsQueryCount == 0)
+
+    let first = try swiftScan.querySupportedArguments()
+    let second = try swiftScan.querySupportedArguments()
+    #expect(first.contains("emit-module"))
+    #expect(second == first)
+    #expect(swiftScan.supportedArgumentsQueryCount == 1)
+  }
+
   @Test func frontendSupportedArguments() throws {
     do {
       // General case: ensure supported frontend arguments have been computed, one way or another

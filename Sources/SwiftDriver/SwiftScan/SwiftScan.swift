@@ -23,6 +23,7 @@ import func Foundation.free
 import class Foundation.JSONDecoder
 import protocol Foundation.LocalizedError
 import struct Foundation.Data
+import class Foundation.NSLock
 
 import protocol TSCBasic.DiagnosticData
 import struct TSCBasic.AbsolutePath
@@ -133,6 +134,13 @@ private extension String {
 
   /// Instance of a scanner, which maintains shared state across scan queries.
   let scanner: swiftscan_scanner_t;
+
+  /// The result of the first successful supported arguments query. The answer
+  /// is a property of the loaded library, and every driver asks for it.
+  private var supportedArguments: Set<String>? = nil
+  /// How many times the library itself was asked for its supported arguments.
+  @_spi(Testing) public private(set) var supportedArgumentsQueryCount = 0
+  private let supportedArgumentsLock = NSLock()
 
   @_spi(Testing) public init(dylib path: AbsolutePath? = nil) throws {
     self.path = path
@@ -397,6 +405,18 @@ private extension String {
 
   @_spi(Testing) public func querySupportedArguments() throws -> Set<String> {
     precondition(canQuerySupportedArguments())
+    return try supportedArgumentsLock.withLock {
+      if let supportedArguments {
+        return supportedArguments
+      }
+      supportedArgumentsQueryCount += 1
+      let result = try queryLibraryForSupportedArguments()
+      supportedArguments = result
+      return result
+    }
+  }
+
+  private func queryLibraryForSupportedArguments() throws -> Set<String> {
     if let queryResultStrings = api.swiftscan_compiler_supported_arguments_query!() {
       defer { api.swiftscan_string_set_dispose!(queryResultStrings) }
       return try toSwiftStringSet(queryResultStrings.pointee)
