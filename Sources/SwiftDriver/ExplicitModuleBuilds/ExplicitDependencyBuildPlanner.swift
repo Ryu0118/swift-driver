@@ -325,6 +325,15 @@ public typealias ExternalTargetModuleDetailsMap = [ModuleDependencyId: ExternalT
                                                         useAbstractPath: Bool,
                                                         inputs: inout [TypedVirtualPath],
                                                         commandLine: inout [Job.ArgTemplate]) throws {
+    // Only the main module passes a description of each dependency to the
+    // frontend. Every other module needs nothing but the paths, and there are
+    // too many of them to describe every dependency of each one.
+    guard moduleId == .swift(dependencyGraph.mainModuleName) else {
+      try Self.addModuleDependencyInputs(of: moduleId, in: dependencyGraph,
+                                         reachabilityMap: reachabilityMap, inputs: &inputs)
+      return
+    }
+
     // Prohibit the frontend from implicitly building textual modules into binary modules.
     var swiftDependencyArtifacts: Set<SwiftModuleArtifactInfo> = []
     var clangDependencyArtifacts: Set<ClangModuleArtifactInfo> = []
@@ -349,7 +358,6 @@ public typealias ExternalTargetModuleDetailsMap = [ModuleDependencyId: ExternalT
 
     // Swift Main Module dependencies are passed encoded in a JSON file as described by
     // SwiftModuleArtifactInfo
-    guard moduleId == .swift(dependencyGraph.mainModuleName) else { return }
     let dependencyFileContent =
       try Self.serializeModuleDependencies(for: moduleId,
                                            swiftDependencyArtifacts: swiftDependencyArtifacts,
@@ -370,6 +378,32 @@ public typealias ExternalTargetModuleDetailsMap = [ModuleDependencyId: ExternalT
       inputs.append(TypedVirtualPath(file: dependencyFile.intern(),
                                      type: .jsonSwiftArtifacts))
     }
+  }
+
+  /// Add the binary module of every dependency of `moduleId` to `inputs`, Swift
+  /// modules first and then Clang modules.
+  private static func addModuleDependencyInputs(of moduleId: ModuleDependencyId,
+                                                in dependencyGraph: InterModuleDependencyGraph,
+                                                reachabilityMap: [ModuleDependencyId : Set<ModuleDependencyId>],
+                                                inputs: inout [TypedVirtualPath]) throws {
+    guard let moduleDependencies = reachabilityMap[moduleId] else {
+      fatalError("Expected reachability information for the module: \(moduleId.moduleName).")
+    }
+    var clangInputs: [TypedVirtualPath] = []
+    for dependencyId in moduleDependencies {
+      switch dependencyId {
+      case .swift:
+        let path = try dependencyGraph.moduleInfo(of: dependencyId).modulePath.path
+        inputs.append(TypedVirtualPath(file: path, type: .swiftModule))
+      case .swiftPrebuiltExternal:
+        let path = try dependencyGraph.swiftPrebuiltDetails(of: dependencyId).compiledModulePath.path
+        inputs.append(TypedVirtualPath(file: path, type: .swiftModule))
+      case .clang:
+        let path = try dependencyGraph.moduleInfo(of: dependencyId).modulePath.path
+        clangInputs.append(TypedVirtualPath(file: path, type: .pcm))
+      }
+    }
+    inputs.append(contentsOf: clangInputs)
   }
 
   private static func addModuleDependency(of moduleId: ModuleDependencyId,

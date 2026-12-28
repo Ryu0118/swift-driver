@@ -3510,6 +3510,44 @@ func getStdlibShimsPaths(_ driver: Driver) throws -> (AbsolutePath, AbsolutePath
     #expect(aModuleDependencies.contains(.swift("B")))
   }
 
+  /// A dependency's build job takes the binary module of everything it reaches,
+  /// Swift modules first. A prebuilt module's binary is its compiled module path.
+  @Test func dependencyJobInputsCoverReachableModules() throws {
+    let driver = try TestDriver(args: ["swiftc", "-explicit-module-build", "-module-name", "Main", "test.swift"])
+    let graph = try JSONDecoder().decode(
+      InterModuleDependencyGraph.self,
+      from: Data(
+        """
+        {"mainModuleName": "Main", "modules": [
+          {"swift": "Main"},
+          {"modulePath": "Main.swiftmodule",
+           "directDependencies": [{"swift": "Top"}],
+           "details": {"swift": {}}},
+          {"swift": "Top"},
+          {"modulePath": "Top.swiftmodule",
+           "directDependencies": [{"swift": "Middle"}],
+           "details": {"swift": {"moduleInterfacePath": "Top.swiftinterface"}}},
+          {"swift": "Middle"},
+          {"modulePath": "Middle.swiftmodule",
+           "directDependencies": [{"swiftPrebuiltExternal": "Prebuilt"}, {"clang": "C"}],
+           "details": {"swift": {"moduleInterfacePath": "Middle.swiftinterface"}}},
+          {"swiftPrebuiltExternal": "Prebuilt"},
+          {"modulePath": "unused.swiftmodule",
+           "details": {"swiftPrebuiltExternal": {"compiledModulePath": "Prebuilt.swiftmodule"}}},
+          {"clang": "C"},
+          {"modulePath": "C.pcm",
+           "details": {"clang": {"moduleMapPath": "C.modulemap", "contextHash": "h", "commandLine": []}}}
+        ]}
+        """.utf8))
+    var planner = try ExplicitDependencyBuildPlanner(dependencyGraph: graph, toolchain: driver.toolchain)
+    let jobs = try planner.generateExplicitModuleDependenciesBuildJobs()
+
+    let top = try #require(jobs.first { $0.moduleName == "Top" })
+    let inputs = top.inputs.map(\.file.name)
+    #expect(Set(inputs.prefix(2)) == ["Middle.swiftmodule", "Prebuilt.swiftmodule"])
+    #expect(inputs.dropFirst(2) == ["C.pcm", "Top.swiftinterface"])
+  }
+
   @Test func explicitSwiftModuleMap() throws {
     let jsonExample: String = """
       [
