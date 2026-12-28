@@ -12,7 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-import SwiftOptions
+@testable import SwiftOptions
 import Testing
 
 @Suite struct SwiftDriverTests {
@@ -32,6 +32,37 @@ import Testing
                      "input1 -color-diagnostics -I foo -I 'bar spaces' -I=wibble input2 -module-name main -package-name mypkg -sanitize=a,b,c -- -foo -bar")
 #endif
     }
+
+  @Test func defaultOptionsLookupIsBuiltOnce() {
+    #expect(OptionTable().trie.root === OptionTable().trie.root)
+  }
+
+  /// Tables with the default options share a lookup structure, which a table
+  /// with modified options must neither use nor change.
+  @Test func modifiedOptionsDoNotShareDefaultLookup() throws {
+    let arguments = ["-color-diagnostics"]
+    #expect(try OptionTable().parse(arguments, for: .batch).description == "-color-diagnostics")
+
+    var modified = OptionTable()
+    modified.options.removeAll { $0 == .colorDiagnostics }
+    #expect(throws: OptionParseError.self) {
+      try modified.parse(arguments, for: .batch)
+    }
+
+    #expect(try OptionTable().parse(arguments, for: .batch).description == "-color-diagnostics")
+  }
+
+  @Test func concurrentParsingWithSharedLookup() async throws {
+    let arguments = ["-module-name", "main", "-Ifoo", "-sanitize=a,b", "input.swift"]
+    let expected = try OptionTable().parse(arguments, for: .batch).description
+    let results = try await withThrowingTaskGroup(of: String.self) { group in
+      for _ in 0..<64 {
+        group.addTask { try OptionTable().parse(arguments, for: .batch).description }
+      }
+      return try await group.reduce(into: []) { $0.append($1) }
+    }
+    #expect(results == Array(repeating: expected, count: 64))
+  }
 
   @Test func parsingRemaining() throws {
     let options = OptionTable()

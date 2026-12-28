@@ -40,11 +40,7 @@ extension OptionTable {
   /// Throws an error if the command line contains any errors.
   public func parse(_ arguments: [String],
                     for driverKind: DriverKind, delayThrows: Bool = false) throws -> ParsedOptions {
-    var trie = PrefixTrie<Option>()
-    // Add all options, ignoring the .noDriver ones
-    for opt in options where !opt.attributes.contains(.noDriver) {
-      trie[opt.spelling] = opt
-    }
+    let trie = self.trie
 
     var parsedOptions = ParsedOptions()
     var seenDashE = false

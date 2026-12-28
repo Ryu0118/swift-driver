@@ -15,7 +15,30 @@ public struct OptionTable {
   public init() { }
 
   /// Retrieve the options.
-  public var options: [Option] = Option.allOptions
+  public var options: [Option] = Option.allOptions {
+    didSet { hasDefaultOptions = false }
+  }
+
+  private var hasDefaultOptions = true
+
+  /// The trie for the default options. A build system creates one driver per
+  /// module in a single process, and building this trie is a large part of the
+  /// cost of creating a driver, so it is built once and then only read.
+  private nonisolated(unsafe) static let defaultTrie = makeTrie(Option.allOptions)
+
+  /// The trie used to match command-line arguments against `options`.
+  var trie: PrefixTrie<Option> {
+    hasDefaultOptions ? Self.defaultTrie : Self.makeTrie(options)
+  }
+
+  private static func makeTrie(_ options: [Option]) -> PrefixTrie<Option> {
+    var trie = PrefixTrie<Option>()
+    // Add all options, ignoring the .noDriver ones
+    for opt in options where !opt.attributes.contains(.noDriver) {
+      trie[opt.spelling] = opt
+    }
+    return trie
+  }
   public lazy var groupMap: [Option.Group: [Option]] = {
     var map = [Option.Group: [Option]]()
     for opt in options {
