@@ -339,6 +339,77 @@ import CRT
     }
   }
 
+  /// Drivers which share a scanner reuse target info, but only for queries
+  /// which agree on everything that can change the answer.
+  @Test func targetInfoIsCachedPerQuery() throws {
+    let driver = try TestDriver(args: ["swiftc", "-target", "arm64-apple-macosx14.0"])
+    let swiftScanLibPath = try #require(try driver.getSwiftScanLibPath())
+    guard localFileSystem.exists(swiftScanLibPath) else { return }
+    let swiftScan = try SwiftScan(dylib: swiftScanLibPath)
+    guard swiftScan.canQueryTargetInfo() else { return }
+
+    func query(target: String, workingDirectory: AbsolutePath) throws -> FrontendTargetInfo {
+      try Driver.queryTargetInfoInProcess(
+        libSwiftScanInstance: swiftScan,
+        toolchain: driver.toolchain,
+        fileSystem: localFileSystem,
+        workingDirectory: workingDirectory,
+        invocationCommand: ["-print-target-info", "-target", target])
+    }
+
+    let cwd = try #require(localFileSystem.currentWorkingDirectory)
+    let first = try query(target: "arm64-apple-macosx14.0", workingDirectory: cwd)
+    let second = try query(target: "arm64-apple-macosx14.0", workingDirectory: cwd)
+    #expect(first.target.triple.triple == "arm64-apple-macosx14.0")
+    #expect(second.target.triple.triple == first.target.triple.triple)
+    #expect(second.runtimeResourcePath.path == first.runtimeResourcePath.path)
+    #expect(swiftScan.targetInfoCache.queryCount == 1)
+
+    let otherTarget = try query(target: "arm64-apple-macosx15.0", workingDirectory: cwd)
+    #expect(otherTarget.target.triple.triple == "arm64-apple-macosx15.0")
+    #expect(swiftScan.targetInfoCache.queryCount == 2)
+
+    _ = try query(target: "arm64-apple-macosx14.0", workingDirectory: cwd.parentDirectory)
+    #expect(swiftScan.targetInfoCache.queryCount == 3)
+  }
+
+  /// The frontend reads `SDKSettings.json` to answer, so a changed SDK has to
+  /// be asked about again.
+  @Test func targetInfoCacheFollowsSDKSettings() async throws {
+    let driver = try TestDriver(args: ["swiftc", "-target", "arm64-apple-macosx14.0"])
+    let swiftScanLibPath = try #require(try driver.getSwiftScanLibPath())
+    guard localFileSystem.exists(swiftScanLibPath) else { return }
+    let swiftScan = try SwiftScan(dylib: swiftScanLibPath)
+    guard swiftScan.canQueryTargetInfo() else { return }
+
+    try await withTemporaryDirectory { sdk in
+      let cwd = try #require(localFileSystem.currentWorkingDirectory)
+      func query() throws {
+        _ = try Driver.queryTargetInfoInProcess(
+          libSwiftScanInstance: swiftScan,
+          toolchain: driver.toolchain,
+          fileSystem: localFileSystem,
+          workingDirectory: cwd,
+          invocationCommand: ["-print-target-info", "-target", "arm64-apple-macosx14.0", "-sdk", sdk.pathString],
+          sdkPath: .absolute(sdk))
+      }
+      func writeSettings(version: String) throws {
+        try localFileSystem.writeFileContents(
+          sdk.appending(component: "SDKSettings.json"),
+          bytes: ByteString(encodingAsUTF8: #"{"Version": "\#(version)", "CanonicalName": "macosx\#(version)"}"#))
+      }
+
+      try writeSettings(version: "14.0")
+      try query()
+      try query()
+      #expect(swiftScan.targetInfoCache.queryCount == 1)
+
+      try writeSettings(version: "15.0")
+      try query()
+      #expect(swiftScan.targetInfoCache.queryCount == 2)
+    }
+  }
+
   @Test func printTargetInfo() async throws {
     do {
       var driver = try TestDriver(args: [

@@ -163,6 +163,9 @@ private extension String {
     dylib.leak()
   }
 
+  /// Answers to target info queries, shared by the drivers which share this scanner.
+  let targetInfoCache = TargetInfoCache()
+
   private func setMainExecutablePath(_ compilerExecutablePath: AbsolutePath?,
                                      of invocation: swiftscan_scan_invocation_t?) {
     guard let compilerExecutablePath,

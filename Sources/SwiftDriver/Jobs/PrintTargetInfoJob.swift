@@ -13,7 +13,10 @@
 //===----------------------------------------------------------------------===//
 
 import protocol TSCBasic.FileSystem
+import struct TSCBasic.ByteString
+import var TSCBasic.localFileSystem
 import class Foundation.JSONDecoder
+import class Foundation.NSLock
 import struct TSCBasic.AbsolutePath
 import class TSCBasic.DiagnosticsEngine
 
@@ -193,40 +196,97 @@ extension Toolchain {
   }
 }
 
+/// Caches successful target info queries. Drivers which share a scanner mostly
+/// ask about the same target and SDK.
+@_spi(Testing) public final class TargetInfoCache {
+  /// Everything that determines the answer to a query.
+  struct Query: Hashable {
+    let workingDirectory: AbsolutePath
+    let compilerExecutablePath: AbsolutePath
+    let invocationCommand: [String]
+    /// The one file the frontend reads to answer, `SDKSettings.json`, or `nil`
+    /// if there is none.
+    let sdkSettings: ByteString?
+  }
+
+  private var answers: [Query: FrontendTargetInfo] = [:]
+  private let lock = NSLock()
+
+  /// How many queries were not answered from the cache.
+  @_spi(Testing) public private(set) var queryCount = 0
+
+  /// Return the cached answer to `query`, or compute and cache it. Errors are
+  /// not cached. Drivers racing on the same new query may each compute it.
+  func targetInfo(for query: Query,
+                  compute: () throws -> FrontendTargetInfo) rethrows -> FrontendTargetInfo {
+    let cached: FrontendTargetInfo? = lock.withLock {
+      if let answer = answers[query] {
+        return answer
+      }
+      queryCount += 1
+      return nil
+    }
+    if let cached {
+      return cached
+    }
+    let answer = try compute()
+    lock.withLock { answers[query] = answer }
+    return answer
+  }
+}
+
 extension Driver {
   @_spi(Testing) public static func queryTargetInfoInProcess(libSwiftScanInstance: SwiftScan,
                                                              toolchain: Toolchain,
                                                              fileSystem: FileSystem,
                                                              workingDirectory: AbsolutePath?,
-                                                             invocationCommand: [String]) throws -> FrontendTargetInfo {
+                                                             invocationCommand: [String],
+                                                             sdkPath: VirtualPath? = nil) throws -> FrontendTargetInfo {
     let cwd = try workingDirectory ?? fileSystem.currentWorkingDirectory ?? fileSystem.tempDirectory
     let compilerExecutablePath = try toolchain.resolvedTool(.swiftCompiler).path
-    let targetInfoData =
-    try libSwiftScanInstance.queryTargetInfoJSON(workingDirectory: cwd,
-                                                 compilerExecutablePath: compilerExecutablePath,
-                                                 invocationCommand: invocationCommand)
-    do {
-      return try JSONDecoder().decode(FrontendTargetInfo.self, from: targetInfoData)
-    } catch let decodingError as DecodingError {
-      let stringToDecode = String(data: targetInfoData, encoding: .utf8)
-      let errorDesc: String
-      switch decodingError {
-      case let .typeMismatch(type, context):
-        errorDesc = "type mismatch: \(type), path: \(context.codingPath)"
-      case let .valueNotFound(type, context):
-        errorDesc = "value missing: \(type), path: \(context.codingPath)"
-      case let .keyNotFound(key, context):
-        errorDesc = "key missing: \(key), path: \(context.codingPath)"
-      case let .dataCorrupted(context):
-        errorDesc = "data corrupted at path: \(context.codingPath)"
-      @unknown default:
-        errorDesc = "unknown decoding error"
+    func queryLibrary() throws -> FrontendTargetInfo {
+      let targetInfoData =
+      try libSwiftScanInstance.queryTargetInfoJSON(workingDirectory: cwd,
+                                                   compilerExecutablePath: compilerExecutablePath,
+                                                   invocationCommand: invocationCommand)
+      do {
+        return try JSONDecoder().decode(FrontendTargetInfo.self, from: targetInfoData)
+      } catch let decodingError as DecodingError {
+        let stringToDecode = String(data: targetInfoData, encoding: .utf8)
+        let errorDesc: String
+        switch decodingError {
+        case let .typeMismatch(type, context):
+          errorDesc = "type mismatch: \(type), path: \(context.codingPath)"
+        case let .valueNotFound(type, context):
+          errorDesc = "value missing: \(type), path: \(context.codingPath)"
+        case let .keyNotFound(key, context):
+          errorDesc = "key missing: \(key), path: \(context.codingPath)"
+        case let .dataCorrupted(context):
+          errorDesc = "data corrupted at path: \(context.codingPath)"
+        @unknown default:
+          errorDesc = "unknown decoding error"
+        }
+        throw Error.unableToDecodeFrontendTargetInfo(
+          stringToDecode,
+          invocationCommand,
+          errorDesc)
       }
-      throw Error.unableToDecodeFrontendTargetInfo(
-        stringToDecode,
-        invocationCommand,
-        errorDesc)
     }
+
+    // Without the SDK path there is no telling whether the SDK has changed.
+    guard sdkPath != nil || !invocationCommand.contains("-sdk") else {
+      return try queryLibrary()
+    }
+    // The library reads the SDK from the disk, whatever `fileSystem` is.
+    let sdkSettings = try sdkPath.flatMap { sdkPath in
+      let root = try AbsolutePath(validating: sdkPath.name, relativeTo: cwd)
+      return try? localFileSystem.readFileContents(root.appending(component: "SDKSettings.json"))
+    }
+    let query = TargetInfoCache.Query(workingDirectory: cwd,
+                                      compilerExecutablePath: compilerExecutablePath,
+                                      invocationCommand: invocationCommand,
+                                      sdkSettings: sdkSettings)
+    return try libSwiftScanInstance.targetInfoCache.targetInfo(for: query, compute: queryLibrary)
   }
 
   static func computeTargetInfo(target: Triple?,
@@ -259,7 +319,7 @@ extension Driver {
         Self.sanitizeCommandForLibScanInvocation(&command)
         return try Self.queryTargetInfoInProcess(libSwiftScanInstance: libSwiftScanInstance, toolchain: toolchain,
                                                  fileSystem: fileSystem, workingDirectory: workingDirectory,
-                                                 invocationCommand: command)
+                                                 invocationCommand: command, sdkPath: sdkPath)
       } catch {
         diagnosticsEngine.emit(.remark_inprocess_target_info_query_failed(error.localizedDescription))
       }
